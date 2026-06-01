@@ -38,6 +38,12 @@ class Sharepoint_Ingestor:
         download_directories, clean_status = self._get_download_configurations(config)
         self.download_directories = download_directories
         self.clean_status = clean_status
+        # Ensure download/metadata directories exist so item.download() / _save_metadata()
+        # don't fail with FileNotFoundError on a fresh machine.
+        for key, directory in self.download_directories.items():
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+                logging.getLogger().info(f"Ensured {key} directory exists: {directory}")
         self.reprocess_configuration = self._get_reprocess_configuration()
         self.start_time = start_time
     
@@ -104,8 +110,20 @@ class Sharepoint_Ingestor:
         max_parallel_executions = self.sharepoint_configuration.get("max_parallel_executions", 1)
         sites = self.sharepoint_configuration.get('sites', {})
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel_executions) as executor:
-            futures = [executor.submit(self.reader.retrieve_site_information, site) for site in sites]
-            concurrent.futures.wait(futures)
+            future_to_site = {
+                executor.submit(self.reader.retrieve_site_information, site): site
+                for site in sites
+            }
+            for future in concurrent.futures.as_completed(future_to_site):
+                site = future_to_site[future]
+                site_name = site.get("name", "<unknown>") if isinstance(site, dict) else str(site)
+                try:
+                    future.result()
+                except Exception as e:
+                    logging.getLogger().error(
+                        f"retrieve_site_information failed for site '{site_name}': {e}",
+                        exc_info=True,
+                    )
 
     def _save_metadata(self, metadata):
         name = metadata["sharepoint"]["name"] + ".metadata"
@@ -116,32 +134,45 @@ class Sharepoint_Ingestor:
     def _process_next_item(self, i):
         item = self.reader.get_next_item()
         while item:
-            item.increment_upload_attempts()
-            
-            logging.getLogger().info(f"Thread {str(i)} start {item.upload_attempts} attempt for {item.name}")
-            
-            start_time = time.time()
-            
-            item_content_path = item.download(self.download_directories["files"])
-            
-            sharepoint_metadata = self._get_metadata_from_item(item)
-            
-            saia_metadata = self.rag_api.upload_document_with_metadata_file(item_content_path, json.dumps(sharepoint_metadata, indent=2))
-            
-            item.set_status(saia_metadata["indexStatus"])
-            
-            metadata = {"sharepoint": sharepoint_metadata, "saia": saia_metadata}
-            
-            self._save_metadata(metadata)
-            
-            if "error" not in saia_metadata and item.status in self.clean_status:
-                 os.remove(item_content_path)
-                
-            end_time = time.time()
-            
-            logging.getLogger().info(f"Thread {str(i)} finished attending  {item.name} in {end_time - start_time:.2f}s with status: {item.status}")
-            
-            if item.status == SUCCESS_STATUS or item.upload_attempts <= self.reprocess_configuration["retry_count"]:
+            item_name = getattr(item, "name", "<unknown>")
+            try:
+                item.increment_upload_attempts()
+
+                logging.getLogger().info(f"Thread {str(i)} start {item.upload_attempts} attempt for {item_name}")
+
+                start_time = time.time()
+
+                item_content_path = item.download(self.download_directories["files"])
+
+                sharepoint_metadata = self._get_metadata_from_item(item)
+
+                saia_metadata = self.rag_api.upload_document_with_metadata_file(item_content_path, json.dumps(sharepoint_metadata, indent=2))
+
+                item.set_status(saia_metadata["indexStatus"])
+
+                metadata = {"sharepoint": sharepoint_metadata, "saia": saia_metadata}
+
+                self._save_metadata(metadata)
+
+                if "error" not in saia_metadata and item.status in self.clean_status:
+                    os.remove(item_content_path)
+
+                end_time = time.time()
+
+                logging.getLogger().info(f"Thread {str(i)} finished attending  {item_name} in {end_time - start_time:.2f}s with status: {item.status}")
+
+                # Advance to the next item when the upload succeeded, or when
+                # we have exhausted the configured retry budget. Otherwise loop
+                # and re-attempt the current item.
+                retry_count = self.reprocess_configuration.get("retry_count", 1)
+                if item.status == SUCCESS_STATUS or item.upload_attempts > retry_count:
+                    item = self.reader.get_next_item()
+            except Exception as e:
+                logging.getLogger().error(
+                    f"Thread {str(i)} failed processing '{item_name}': {e}",
+                    exc_info=True,
+                )
+                # Move on to the next item so a single failure doesn't kill the worker.
                 item = self.reader.get_next_item()
             
     def process_file_items(self):
@@ -153,9 +184,17 @@ class Sharepoint_Ingestor:
         
         max_parallel_executions = self.saia_configuration.get("max_parallel_executions", 1)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel_executions) as executor:
-            futures = [executor.submit(self._process_next_item, i) for i in range(max_parallel_executions)]
-            concurrent.futures.wait(futures)
-    
+            futures = {executor.submit(self._process_next_item, i): i for i in range(max_parallel_executions)}
+            for future in concurrent.futures.as_completed(futures):
+                worker_index = futures[future]
+                try:
+                    future.result()
+                except Exception as e:
+                    logging.getLogger().error(
+                        f"Worker thread {worker_index} crashed: {e}",
+                        exc_info=True,
+                    )
+
         end_time = time.time()
         
         logging.getLogger().info(f"Upload to { profile_name } finished at {end_time - start_time:.2f}s")
