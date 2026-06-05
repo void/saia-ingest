@@ -7,7 +7,15 @@ name = "saia-ingest"
 description = "Globant Enterprise AI Ingest utilities"
 authors = ["Luciano Silveira <lsilveira@genexus.com>"]
 license = "MIT"
-#packages = [{include = "saia-ingest"}]
+packages = [
+    { include = "saia_ingest" },
+    { include = "sharepoint" },
+    { include = "amazon_s3" },
+    { include = "atlassian_confluence" },
+    { include = "atlassian_jira" },
+    { include = "gdrive" },
+    { include = "fs" },
+]
 readme = "README.md"
 repository = "https://www.github.com/genexuslabs/saia-ingest"
 version = "0.0.2"
